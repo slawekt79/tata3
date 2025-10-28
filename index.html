@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Fuel Alert Odometer</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap" rel="stylesheet">
+    <!-- Firebase Imports -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, onSnapshot, updateDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // Expose Firebase objects globally for use in the main script block
+        window.firebase = {
+            initializeApp,
+            getAuth,
+            signInAnonymously,
+            signInWithCustomToken,
+            onAuthStateChanged,
+            getFirestore,
+            doc,
+            getDoc,
+            setDoc,
+            onSnapshot,
+            updateDoc,
+            setLogLevel
+        };
+    </script>
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #0d1117; color: #ffffff; }
+        .card { background-color: #161b22; box-shadow: 0 10px 15px rgba(0, 0, 0, 0.5); }
+        .gauge-text { font-size: 4rem; line-height: 1; font-weight: 700; color: #ffeb3b; }
+        .unit-text { font-size: 1.5rem; color: #9c9c9c; }
+        .danger-button { background-color: #dc2626; }
+        .danger-button:hover { background-color: #b91c1c; }
+        .action-button { background-color: #3b82f6; transition: background-color 0.15s; }
+        .action-button:hover { background-color: #2563eb; }
+        .alert-modal-bg { background-color: rgba(0, 0, 0, 0.9); }
+    </style>
+</head>
+<body class="flex flex-col items-center justify-center min-h-screen p-4">
+
+    <!-- Firebase Status -->
+    <div id="status-message" class="text-sm font-semibold text-center mb-4 p-2 rounded-lg w-full max-w-md bg-yellow-900 text-yellow-300">
+        Loading...
+    </div>
+
+    <!-- Main Odometer Card -->
+    <div id="app-container" class="card p-6 rounded-xl w-full max-w-md mb-6 transition-opacity duration-500 opacity-0">
+        <h1 class="text-2xl font-bold mb-4 text-center text-blue-400">Fuel Alert Odometer (GPS)</h1>
+
+        <!-- Target Setting -->
+        <div class="mb-6 p-4 rounded-lg bg-gray-800">
+            <label for="target-km" class="block text-sm font-medium text-gray-400 mb-1">Refuel Alert Distance (km)</label>
+            <input type="number" id="target-km" value="200" min="10" class="w-full p-2 rounded-lg bg-gray-700 text-yellow-300 border-none focus:ring-blue-500 focus:border-blue-500" placeholder="e.g., 200">
+        </div>
+
+        <!-- Distance Display -->
+        <div class="text-center mb-6">
+            <p class="text-xl text-gray-400 mb-2">Distance Traveled</p>
+            <div class="gauge-text">
+                <span id="current-distance">0.0</span>
+            </div>
+            <p class="unit-text">km</p>
+            <p id="remaining-distance" class="text-lg font-medium mt-2 text-green-400">
+                <span id="remaining-value">200.0</span> km Remaining
+            </p>
+        </div>
+
+        <!-- Control Buttons -->
+        <div class="flex flex-col space-y-3">
+            <button id="start-button" class="action-button text-white font-bold py-3 px-4 rounded-xl text-lg">
+                Start Trip Tracking
+            </button>
+            <button id="pause-button" class="danger-button text-white font-bold py-3 px-4 rounded-xl text-lg hidden">
+                Pause Tracking
+            </button>
+            <button id="reset-button" class="bg-gray-600 hover:bg-gray-500 text-white font-bold py-2 px-4 rounded-xl text-sm">
+                Reset Trip
+            </button>
+        </div>
+
+        <!-- Debug/Info Section -->
+        <div class="mt-6 pt-4 border-t border-gray-700 text-xs text-gray-500">
+            <p>Status: <span id="gps-status">Awaiting Start</span></p>
+            <p>Last Position Accuracy: <span id="accuracy-info">N/A</span></p>
+            <p>User ID: <span id="user-id-display">...</span></p>
+        </div>
+    </div>
+
+    <!-- Alert Modal (Hidden by default) -->
+    <div id="alert-modal" class="hidden fixed inset-0 flex items-center justify-center z-50 alert-modal-bg">
+        <div class="card p-8 rounded-xl w-11/12 max-w-sm text-center border-4 border-red-500 animate-pulse">
+            <svg class="mx-auto h-16 w-16 text-red-500 mb-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.372 16c-.77 1.333.192 3 1.732 3z"/>
+            </svg>
+            <h2 class="text-3xl font-bold text-red-400 mb-3">REFUEL NOW!</h2>
+            <p class="text-lg text-white mb-6">You have traveled <span id="alert-distance">0</span> km.</p>
+            <button id="acknowledge-button" class="action-button text-white font-bold py-3 px-6 rounded-xl text-lg w-full">
+                Acknowledge & Reset Trip
+            </button>
+        </div>
+    </div>
+
+    <!-- The core application logic -->
+    <script>
+        // Global environment variables
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        // Firebase variables
+        let app, db, auth, userId = 'anonymous';
+        let tripDataRef;
+
+        // App State Variables
+        let isTracking = false;
+        let watchId = null;
+        let lastPosition = null; // { latitude, longitude }
+        let totalDistanceKm = 0.0;
+        let targetKm = 200;
+
+        // DOM Elements
+        const statusEl = document.getElementById('status-message');
+        const appContainerEl = document.getElementById('app-container');
+        const currentDistanceEl = document.getElementById('current-distance');
+        const remainingDistanceEl = document.getElementById('remaining-value');
+        const targetKmEl = document.getElementById('target-km');
+        const startButtonEl = document.getElementById('start-button');
+        const pauseButtonEl = document.getElementById('pause-button');
+        const resetButtonEl = document.getElementById('reset-button');
+        const gpsStatusEl = document.getElementById('gps-status');
+        const accuracyInfoEl = document.getElementById('accuracy-info');
+        const userIdDisplayEl = document.getElementById('user-id-display');
+        const alertModalEl = document.getElementById('alert-modal');
+        const alertDistanceEl = document.getElementById('alert-distance');
+        const acknowledgeButtonEl = document.getElementById('acknowledge-button');
+
+        // --- Firebase Initialization and Authentication ---
+
+        async function initFirebase() {
+            try {
+                // setLogLevel('debug'); // Uncomment for verbose Firebase logging
+                app = firebase.initializeApp(firebaseConfig);
+                db = firebase.getFirestore(app);
+                auth = firebase.getAuth(app);
+
+                updateStatus('Authenticating...');
+
+                // Sign in using custom token or anonymously
+                if (initialAuthToken) {
+                    await firebase.signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await firebase.signInAnonymously(auth);
+                }
+
+                firebase.onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        userIdDisplayEl.textContent = userId.substring(0, 8) + '...';
+                        tripDataRef = firebase.doc(db, `artifacts/${appId}/users/${userId}/tripData/currentTrip`);
+                        loadTripData();
+                        updateStatus('Ready to track. Press START.', 'bg-green-900 text-green-300');
+                        appContainerEl.classList.remove('opacity-0');
+                    } else {
+                        updateStatus('Authentication failed. Cannot save data.', 'bg-red-900 text-red-300');
+                    }
+                });
+
+            } catch (error) {
+                console.error("Firebase Initialization Error:", error);
+                updateStatus(`Error: ${error.message}`, 'bg-red-900 text-red-300');
+            }
+        }
+
+        // --- Firestore Data Management ---
+
+        function loadTripData() {
+            firebase.onSnapshot(tripDataRef, (doc) => {
+                if (doc.exists()) {
+                    const data = doc.data();
+                    // Load distance and ensure it's a number
+                    totalDistanceKm = parseFloat(data.distanceKm) || 0.0;
+                    // Load target, default to 200
+                    targetKm = parseFloat(data.targetKm) || 200;
+                    
+                    targetKmEl.value = targetKm;
+                    updateDisplay();
+                    checkAlert();
+                    console.log("Trip data loaded:", data);
+                } else {
+                    // Create a new document if it doesn't exist
+                    saveTripData();
+                    console.log("No trip data found, initializing new trip.");
+                }
+            }, (error) => {
+                console.error("Error loading trip data:", error);
+                updateStatus('Error loading data: check console.', 'bg-red-900 text-red-300');
+            });
+        }
+
+        async function saveTripData() {
+            try {
+                const data = {
+                    distanceKm: totalDistanceKm.toFixed(2),
+                    targetKm: parseFloat(targetKmEl.value),
+                    timestamp: new Date().toISOString()
+                };
+                
+                // Use setDoc to create/overwrite or updateDoc to just update
+                await firebase.setDoc(tripDataRef, data, { merge: true });
+                console.log("Trip data saved:", data);
+
+            } catch (error) {
+                console.error("Error saving trip data:", error);
+                updateStatus('Error saving data: check console.', 'bg-red-900 text-red-300');
+            }
+        }
+        
+        async function resetTripData() {
+            totalDistanceKm = 0.0;
+            updateDisplay();
+            try {
+                await firebase.updateDoc(tripDataRef, {
+                    distanceKm: "0.00",
+                    timestamp: new Date().toISOString(),
+                    // Note: TargetKm is not reset, as the user likely wants to keep it.
+                });
+                console.log("Trip data reset in Firestore.");
+                updateStatus('Trip reset. Ready to start.', 'bg-green-900 text-green-300');
+            } catch (error) {
+                console.error("Error resetting trip data:", error);
+            }
+        }
+
+        // --- GPS and Distance Calculation ---
+
+        // Helper function: Calculates distance between two coordinates using Haversine formula
+        function getDistance(lat1, lon1, lat2, lon2) {
+            const R = 6371; // Radius of Earth in kilometers
+            const dLat = (lat2 - lat1) * (Math.PI / 180);
+            const dLon = (lon2 - lon1) * (Math.PI / 180);
+            const a = 
+                Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+                Math.cos(lat1 * (Math.PI / 180)) * Math.cos(lat2 * (Math.PI / 180)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+            const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+            return R * c; // Distance in km
+        }
+
+        function handlePosition(position) {
+            const { latitude, longitude, accuracy } = position.coords;
+            const newPosition = { latitude, longitude };
+            
+            // Display GPS accuracy
+            accuracyInfoEl.textContent = `${accuracy.toFixed(1)} meters`;
+
+            // Filter out low-accuracy readings (e.g., accuracy > 30 meters) if needed, 
+            // but for motorcycles, we usually want all data, just be aware of drift.
+            
+            if (lastPosition) {
+                const distanceDeltaKm = getDistance(
+                    lastPosition.latitude, lastPosition.longitude,
+                    newPosition.latitude, newPosition.longitude
+                );
+                
+                // Only count movement if distance is significant (e.g., > 5 meters) to reduce GPS drift noise
+                if (distanceDeltaKm * 1000 > 5) {
+                    totalDistanceKm += distanceDeltaKm;
+                    updateDisplay();
+                    saveTripData();
+                    checkAlert();
+                }
+            }
+            lastPosition = newPosition;
+        }
+
+        function handleError(error) {
+            let message = '';
+            let statusClass = 'bg-red-900 text-red-300'; // Default class for errors
+
+            switch (error.code) {
+                case error.PERMISSION_DENIED:
+                    // More detailed message to guide the user to check settings
+                    message = "Location access DENIED. Your browser or device is blocking location tracking. Please check your browser's site settings for this page and change permission to 'Allow'.";
+                    gpsStatusEl.textContent = 'Error: Permission Denied';
+                    break;
+                case error.POSITION_UNAVAILABLE:
+                    message = "Location unavailable. Check your device's GPS signal or service.";
+                    gpsStatusEl.textContent = 'Error: Unavailable';
+                    break;
+                case error.TIMEOUT:
+                    message = "GPS request timed out. Try starting again or move to an open area for a stronger signal.";
+                    gpsStatusEl.textContent = 'Error: Timeout';
+                    break;
+                case error.UNKNOWN_ERROR:
+                    message = "An unknown GPS error occurred.";
+                    gpsStatusEl.textContent = 'Error: Unknown';
+                    break;
+                default:
+                    message = `An unexpected error occurred (Code: ${error.code}).`;
+                    gpsStatusEl.textContent = 'Error: Unknown';
+            }
+            
+            // Update the prominent status bar with the error message
+            updateStatus(`GPS Error: ${message}`, statusClass);
+            
+            // Stop tracking to reset the state
+            stopTracking();
+        }
+        
+        // --- Core Tracking Functions ---
+        
+        function startTracking() {
+            if (isTracking) return;
+
+            if (!navigator.geolocation) {
+                gpsStatusEl.textContent = 'Geolocation not supported.';
+                updateStatus('Geolocation not supported by your browser.', 'bg-red-900 text-red-300');
+                return;
+            }
+
+            // Options for high accuracy and continuous updates
+            const options = {
+                enableHighAccuracy: true,
+                timeout: 10000, // 10 seconds to get a fix
+                maximumAge: 0 // No cached positions
+            };
+
+            // Reset last position to avoid calculation jump from previous session
+            lastPosition = null; 
+            
+            // Calling watchPosition is what triggers the native browser permission prompt if needed
+            watchId = navigator.geolocation.watchPosition(handlePosition, handleError, options);
+            isTracking = true;
+            
+            // UI Updates
+            startButtonEl.classList.add('hidden');
+            pauseButtonEl.classList.remove('hidden');
+            targetKmEl.disabled = true;
+            gpsStatusEl.textContent = 'Tracking Active...';
+            updateStatus('Tracking active! Distance logging...', 'bg-blue-900 text-blue-300');
+        }
+
+        function stopTracking() {
+            if (watchId !== null) {
+                navigator.geolocation.clearWatch(watchId);
+                watchId = null;
+            }
+            isTracking = false;
+            
+            // UI Updates
+            startButtonEl.classList.remove('hidden');
+            pauseButtonEl.classList.add('hidden');
+            targetKmEl.disabled = false;
+            gpsStatusEl.textContent = 'Tracking Paused';
+            updateStatus('Tracking paused. Press START to resume.', 'bg-yellow-900 text-yellow-300');
+        }
+        
+        // --- Alert and Display Functions ---
+        
+        function updateDisplay() {
+            // Update current distance
+            currentDistanceEl.textContent = totalDistanceKm.toFixed(1);
+            
+            // Update remaining distance
+            const remaining = targetKm - totalDistanceKm;
+            if (remaining > 0) {
+                remainingDistanceEl.textContent = remaining.toFixed(1);
+                remainingDistanceEl.closest('p').classList.remove('text-red-400');
+                remainingDistanceEl.closest('p').classList.add('text-green-400');
+            } else {
+                remainingDistanceEl.textContent = "0.0";
+                remainingDistanceEl.closest('p').classList.remove('text-green-400');
+                remainingDistanceEl.closest('p').classList.add('text-red-400');
+            }
+        }
+        
+        function checkAlert() {
+            if (totalDistanceKm >= targetKm) {
+                // Stop tracking immediately
+                stopTracking(); 
+                
+                // Show the modal
+                alertDistanceEl.textContent = totalDistanceKm.toFixed(1);
+                alertModalEl.classList.remove('hidden');
+                
+                // Play a loud sound
+                const audio = new Audio('https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3'); 
+                audio.loop = true;
+                audio.volume = 1.0;
+                audio.play().catch(e => console.error("Audio playback failed:", e));
+
+                // Save audio instance to stop it later
+                alertModalEl.dataset.audio = audio; 
+                
+                // Vibrate the device (standard pattern: 200ms on, 100ms off, 200ms on, 100ms off, 500ms on)
+                if (navigator.vibrate) {
+                    navigator.vibrate([200, 100, 200, 100, 500]);
+                }
+            }
+        }
+        
+        function updateStatus(message, className = 'bg-yellow-900 text-yellow-300') {
+            statusEl.textContent = message;
+            statusEl.className = `text-sm font-semibold text-center mb-4 p-2 rounded-lg w-full max-w-md ${className}`;
+        }
+
+        // --- Event Listeners ---
+        
+        startButtonEl.addEventListener('click', startTracking);
+
+        pauseButtonEl.addEventListener('click', stopTracking);
+
+        resetButtonEl.addEventListener('click', () => {
+             // We replace the native browser confirm() with a custom modal for better UX in a real-world app.
+             // For simplicity here, we'll keep the browser confirm but note this should be a custom modal.
+             if (confirm("Are you sure you want to RESET the trip distance to 0 km?")) {
+                 stopTracking();
+                 resetTripData();
+             }
+        });
+        
+        targetKmEl.addEventListener('change', () => {
+            // The value is automatically saved in the loadTripData snapshot listener 
+            // when the data is updated. We must update the value in Firebase immediately.
+            const newTarget = parseFloat(targetKmEl.value);
+            if (!isNaN(newTarget) && newTarget > 0) {
+                targetKm = newTarget;
+                saveTripData(); // Save new target immediately
+                updateDisplay();
+                checkAlert();
+            } else {
+                targetKmEl.value = targetKm; // Revert to last valid target
+            }
+        });
+        
+        acknowledgeButtonEl.addEventListener('click', () => {
+            // 1. Stop the audio and hide the modal
+            const audio = alertModalEl.dataset.audio;
+            if (audio) {
+                audio.pause();
+                audio.currentTime = 0;
+            }
+            alertModalEl.classList.add('hidden');
+            
+            // 2. Stop any remaining vibration
+            if (navigator.vibrate) {
+                navigator.vibrate(0);
+            }
+            
+            // 3. Reset the trip distance
+            resetTripData();
+        });
+
+        // --- Initial Load ---
+        window.addEventListener('load', () => {
+            // Initialize Firebase on load
+            if (window.firebase) {
+                initFirebase();
+            } else {
+                updateStatus('Firebase scripts failed to load.', 'bg-red-900 text-red-300');
+            }
+        });
+
+    </script>
+</body>
+</html>
